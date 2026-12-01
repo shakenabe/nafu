@@ -1,0 +1,950 @@
+Option Explicit
+' AMS v0.3.1 / 共通仕様（架空データ専用の試作）
+' 1. AMS_Setup: 空白の作業ブックに初回だけ実行。
+' 2. HOMEをセル結合・罫線・文字入力で自由に編集する。
+' 3. PANELS / ALARMSの設定を編集して AMS_Refresh を実行。
+' 4. MAP_*, SEARCHは自動生成領域。手入力しない。
+' 5. 既存のHOMEの色・罫線・結合・制御盤番号は維持する。
+' 6. 位置変更時は結合セルの左上セルをPANELSのD列に設定。
+' 7. 実際の資料は承認された社内環境でのみ登録・照合する。
+'    手順書の代替ではなく、正式文書の参照用。
+' 8. エラー途中では部分更新の可能性がある。作業コピーで実行。
+' 9. v0.3.1：HOME→個別MAP→SEARCH→設定表の順に並び替える。
+' 10. 旧AMS_TRACKは識別文字が一致した場合のみ更新時に削除する。
+' 11. Dimは変数宣言、Constは固定値、Subは処理、Functionは値を返す処理。
+'     配列は同じ種類のデータを番号付きで保存する箱。
+'     HTMLのリンクに近いのがLinkCell。画面とデータを分けて考える。
+'     まずAMS_Setup、AMS_Refresh、LoadConfig、LinkCellの順に読むと分かりやすい。
+
+' 登録できる警報グループの上限。配列の200と合わせて変更する。
+Private Const MAX_GROUPS As Long = 200
+' 登録できる個別警報の上限。配列の5000と合わせて変更する。
+Private Const MAX_ALARMS As Long = 5000
+' AMS生成シートを識別する印。旧版と同じ値を維持して互換性を確保する。
+Private Const TAG As String = "AMS_GENERATED_v03"
+' 操作対象のブック。各処理で共通使用する。
+Private amsDocument As Object
+' 設定検査で見つかったエラー内容。
+Private configError As String
+' グループID（例：P01）。添字はグループ番号。
+Private groupIds(1 To 200) As String
+' 制御盤の表示名称。
+Private panelNames(1 To 200) As String
+' HOMEに表示する警報番号。
+Private alarmGroupLabels(1 To 200) As String
+' HOMEのリンクを設定するセル番地。
+Private homeAddresses(1 To 200) As String
+' 警報有無。Trueなら個別マップを作る。
+Private hasAlarm(1 To 200) As Boolean
+' 各マップの行数。
+Private mapRowCounts(1 To 200) As Long
+' 各マップの列数。
+Private mapColumnCounts(1 To 200) As Long
+' 個別警報が所属するグループの配列番号。
+Private alarmGroupIndexes(1 To 5000) As Long
+' 個別警報の行番号（A=1）。
+Private alarmRows(1 To 5000) As Long
+' 個別警報の列番号（1から開始）。
+Private alarmColumns(1 To 5000) As Long
+' 警報窓に表示する警報名称。
+Private alarmNames(1 To 5000) As String
+' 対応する正式文書URL。
+Private alarmUrls(1 To 5000) As String
+' 文書の確認状態。確認済のときだけリンク化する。
+Private alarmCheckStatus(1 To 5000) As String
+' 読み込み済みグループ数。
+Private groupCount As Long
+' 読み込み済み個別警報数。
+Private alarmCount As Long
+
+' 初回用: 架空の7面を配置。右左の縦列と下部の横列。
+
+' ------------------------------------------------------------
+' AMS_Setup：初回だけ実行する。HOMEの見本と設定表を作り、最後に更新処理を呼ぶ。既存の設定を上書きしない。
+' ------------------------------------------------------------
+Sub AMS_Setup()
+    Dim groupIndex As Long  ' 繰り返し処理の番号
+    Dim panelSamples As Variant  ' PANELSに書き込む見本データの一覧
+    Dim sampleRow As Variant  ' 見本データから取り出した1行分
+    On Error GoTo Failed
+    InitDoc
+    If ExistsSheet("HOME") Or ExistsSheet("PANELS") Or ExistsSheet("ALARMS") Or ExistsSheet("SEARCH") Or ExistsSheet("AMS_TRACK") Then
+        MsgBox "初回生成済み、または同名シートがあります。空白の作業ブックを使用してください。": Exit Sub
+    End If
+    CreateInitialHome
+    EnsureSheet "PANELS"
+    EnsureSheet "ALARMS"
+    BaseHome
+    BoxCell "HOME", "B2:AA3", "制御盤 全体マップ", 20, False
+    BoxCell "HOME", "B5:E7", "検索", 13, True
+    ' 左の制御盤番号 / 警報番号（2群の例）
+    BoxCell "HOME", "H6:I10", "制御盤 01", 11, True
+    BoxCell "HOME", "J6:K10", "警報 01", 11, True
+    BoxCell "HOME", "H11:I15", "制御盤 02", 11, True
+    BoxCell "HOME", "J11:K12", "警報 02-1", 10, True
+    BoxCell "HOME", "J13:K15", "警報 02-2", 10, True
+    BoxCell "HOME", "H16:I20", "制御盤 03", 11, True
+    BoxCell "HOME", "J16:K20", "警報なし", 11, True
+    ' 右は警報番号 / 制御盤番号の順に配置
+    BoxCell "HOME", "U6:V10", "制御盤 04", 11, True
+    BoxCell "HOME", "S6:T10", "警報 04", 11, True
+    BoxCell "HOME", "U11:V15", "制御盤 05", 11, True
+    BoxCell "HOME", "S11:T12", "警報 05-1", 10, True
+    BoxCell "HOME", "S13:T15", "警報 05-2", 10, True
+    BoxCell "HOME", "U16:V20", "制御盤 06", 11, True
+    BoxCell "HOME", "S16:T20", "警報 06", 11, True
+    ' 下部の横向き制御盤
+    BoxCell "HOME", "L22:R23", "制御盤 07", 11, True
+    BoxCell "HOME", "L21:N21", "警報 07-1", 10, True
+    BoxCell "HOME", "O21:R21", "警報 07-2", 10, True
+    Put "HOME", "B26", "試作・架空データ / 警報状態を表示するものではありません"
+    WriteRow "PANELS", 1, Array("グループID", "制御盤番号", "警報番号表示", "HOME左上セル", "有無(YES/NO)", "行数", "列数")
+    ' 追加例：P08, 制御盤08, 警報08, J25, YES, 4, 6
+    ' HOMEにJ25を含むセル枠を手描きし、左上セルをD列に入力。
+    ' グループIDは英数字・_のみ、重複不可、20文字以内。
+    ' 1盤に複数の警報群がある場合はIDを分ける（P02_1/P02_2）。
+    panelSamples = Array( _
+        Array("P01", "制御盤 01", "警報 01", "J6", "YES", "4", "6"), _
+        Array("P02_1", "制御盤 02", "警報 02-1", "J11", "YES", "4", "6"), _
+        Array("P02_2", "制御盤 02", "警報 02-2", "J13", "YES", "4", "6"), _
+        Array("P03", "制御盤 03", "警報なし", "J16", "NO", "", ""), _
+        Array("P04", "制御盤 04", "警報 04", "S6", "YES", "4", "6"), _
+        Array("P05_1", "制御盤 05", "警報 05-1", "S11", "YES", "4", "6"), _
+        Array("P05_2", "制御盤 05", "警報 05-2", "S13", "YES", "4", "6"), _
+        Array("P06", "制御盤 06", "警報 06", "S16", "YES", "4", "6"), _
+        Array("P07_1", "制御盤 07", "警報 07-1", "L21", "YES", "4", "6"), _
+        Array("P07_2", "制御盤 07", "警報 07-2", "O21", "YES", "4", "6"))
+    For groupIndex = LBound(panelSamples) To UBound(panelSamples)
+        sampleRow = panelSamples(groupIndex)
+        WriteRow "PANELS", groupIndex + 2, sampleRow
+    Next groupIndex
+    WriteRow "ALARMS", 1, Array("グループID", "行(A-L)", "列(1-12)", "警報名称", "正式文書URL", "確認状態")
+    ' 追加例：P01, B, 3, 警報04, https://example.com/, 未確認
+    ' URLを確認してから「確認済」と入力した場合のみリンク化。
+    ' 未確認・空欄・URLなしは文字表示だけ。初期データにはURLなし。
+    For groupIndex = 1 To 3
+        WriteRow "ALARMS", groupIndex + 1, Array("P01", "A", CStr(groupIndex), "警報" & Format(groupIndex, "00"), "", "未確認")
+    Next groupIndex
+    FormatInput "PANELS", 7
+    FormatInput "ALARMS", 6
+    AMS_Refresh
+    Exit Sub
+Failed:
+    MsgBox "初回生成エラー: " & ErrorText()
+End Sub
+
+' 設定表を検査してから再生成。HOMEはリンク対象セル以外を変更しない。
+
+' ------------------------------------------------------------
+' AMS_Refresh：通常の更新用。設定表を読み、入力ミスを検査してからHOMEのリンク・個別マップ・検索表を更新する。
+' ------------------------------------------------------------
+Sub AMS_Refresh()
+    Dim groupIndex As Long  ' 繰り返し処理の番号
+    Dim alarmIndex As Long  ' 内側の繰り返し処理の番号
+    Dim searchRow As Long  ' SEARCHの次の書き込み行
+    Dim mapSheetName As String  ' 現在作成している個別マップのシート名
+    Dim alarmCell As String  ' 警報名称を書き込む個別マップのセル番地
+    Dim checkStatus As String  ' 警報文書の確認状態
+    Dim documentStatus As String  ' 文書の状態またはリンク先
+    Dim firstSearchRow As Long  ' グループの検索結果を書き始めた行
+    On Error GoTo Failed
+    InitDoc
+    configError = ""
+    If Not ExistsSheet("HOME") Or Not ExistsSheet("PANELS") Or Not ExistsSheet("ALARMS") Then
+        MsgBox "AMS_Setupを先に実行してください。": Exit Sub
+    End If
+    If Not LoadConfig() Then
+        MsgBox "設定エラー（更新なし）: " & configError: Exit Sub
+    End If
+    If Not OwnedOrMissing("SEARCH") Then
+        MsgBox "SEARCHが自動生成シートではありません。更新中止。": Exit Sub
+    End If
+    For groupIndex = 1 To groupCount
+        If hasAlarm(groupIndex) Then
+            If Not OwnedOrMissing("MAP_" & groupIds(groupIndex)) Then
+                MsgBox "同名の非管理シート: MAP_" & groupIds(groupIndex): Exit Sub
+            End If
+        End If
+    Next groupIndex
+    ' AMS_TRACKは廃止。HOMEの既存リンクから直接判定する。
+    ' 入力検査とシート名の確認が済んでから変更を始める。
+    ClearHomeMapLinks
+    HideUnusedMaps
+    PrepareGenerated "SEARCH"
+    WriteRow "SEARCH", 4, Array("制御盤番号", "警報番号", "警報窓", "警報名称", "文書状態", "マップ", "手順書")
+    Put "SEARCH", "A2", "警報検索：列のフィルターまたはCtrl+Fで検索"
+    LinkCell "SEARCH", "G2", "一覧に戻る", "HOME", ""
+    LinkCell "HOME", "B5", "検索", "SEARCH", ""
+    searchRow = 5
+    ' PANELSの1行につき1つの警報グループを処理する。
+    ' 例：IDがP01なら、移動先のシート名はMAP_P01。
+    For groupIndex = 1 To groupCount
+        mapSheetName = "MAP_" & groupIds(groupIndex)
+        If hasAlarm(groupIndex) Then
+            PrepareGenerated mapSheetName
+            MakeMap mapSheetName, panelNames(groupIndex) & " " & alarmGroupLabels(groupIndex) & " 警報窓マップ", mapRowCounts(groupIndex), mapColumnCounts(groupIndex)
+            LinkCell "HOME", homeAddresses(groupIndex), alarmGroupLabels(groupIndex), mapSheetName, ""
+            firstSearchRow = searchRow
+            For alarmIndex = 1 To alarmCount
+                If alarmGroupIndexes(alarmIndex) = groupIndex Then
+                    ' 警報窓の座標をセル番地へ変換する。
+                    ' A行・1列目はC5、A行・2列目はD5になる。
+                    ' 表の位置を変える場合はMakeMapの行列見出しも合わせて変更。
+                    alarmCell = Chr(66 + alarmColumns(alarmIndex)) & CStr(4 + alarmRows(alarmIndex))
+                    Put mapSheetName, alarmCell, alarmNames(alarmIndex)
+                    checkStatus = alarmCheckStatus(alarmIndex)
+                    ' URLの管理方式を変更する場合はここを見直す。
+                    ' 現在はALARMSのE列のURLとF列の確認状態を使用。
+                    ' URLの自動組み立ては未実装。社内の文書規則を確認してから追加する。
+                    If checkStatus = "確認済" And IsHttps(alarmUrls(alarmIndex)) Then
+                        LinkCell mapSheetName, alarmCell, alarmNames(alarmIndex), "", alarmUrls(alarmIndex)
+                        documentStatus = "確認済リンク"
+                    ElseIf alarmUrls(alarmIndex) = "" Then
+                        documentStatus = "URL未登録"
+                    Else
+                        documentStatus = "未確認"
+                    End If
+                    WriteRow "SEARCH", searchRow, Array(panelNames(groupIndex), alarmGroupLabels(groupIndex), Chr(64 + alarmRows(alarmIndex)) & alarmColumns(alarmIndex), alarmNames(alarmIndex), documentStatus)
+                    LinkCell "SEARCH", "F" & searchRow, "マップ", mapSheetName, ""
+                    If documentStatus = "確認済リンク" Then LinkCell "SEARCH", "G" & searchRow, "手順書", "", alarmUrls(alarmIndex)
+                    searchRow = searchRow + 1
+                End If
+            Next alarmIndex
+            If searchRow = firstSearchRow Then
+                WriteRow "SEARCH", searchRow, Array(panelNames(groupIndex), alarmGroupLabels(groupIndex), "", "警報窓未登録", "未登録")
+                LinkCell "SEARCH", "F" & searchRow, "マップ", mapSheetName, ""
+                searchRow = searchRow + 1
+            End If
+        Else
+            PlainCell "HOME", homeAddresses(groupIndex), "警報なし"
+            WriteRow "SEARCH", searchRow, Array(panelNames(groupIndex), alarmGroupLabels(groupIndex), "", "警報なし", "対象外")
+            searchRow = searchRow + 1
+        End If
+    Next groupIndex
+    FormatSearch searchRow - 1
+    RemoveLegacyTrack
+    ArrangeSheets
+    ActivateHome
+    MsgBox "AMS更新完了：警報グループ " & groupCount & " / 登録警報 " & alarmCount & Chr(10) & "正式使用前に名称・位置・文書リンクを照合してください。"
+    Exit Sub
+Failed:
+    MsgBox "更新エラー（部分更新の可能性あり）: " & ErrorText()
+End Sub
+
+
+' ------------------------------------------------------------
+' LoadConfig：PANELSとALARMSを読み込んで配列に格納する。入力エラーがあればFalseを返す。シートを書き換える前の検査。
+' ------------------------------------------------------------
+Private Function LoadConfig() As Boolean
+    Dim inputRow As Long  ' 繰り返し処理の番号
+    Dim checkIndex As Long  ' 内側の繰り返し処理の番号
+    Dim groupIndex As Long  ' ALARMSのIDがPANELS配列の何番目か
+    Dim lastInputRow As Long  ' 設定表の最終行
+    Dim groupId As String  ' 読み込んだグループID
+    Dim homeCell As String  ' HOMEのセル番地
+    Dim rowText As String  ' 行数または行記号の文字列
+    Dim columnText As String  ' 列数または列番号の文字列
+    Dim alarmYesNo As String  ' 警報の有無（YES/NO）
+    groupCount = 0
+    alarmCount = 0
+    ' PANELSの1行目は見出しなので、2行目から設定を読む。
+    lastInputRow = LastRow("PANELS")
+    If lastInputRow > MAX_GROUPS + 1 Then
+        configError = "PANELSは200行まで"
+        Exit Function
+    End If
+    For inputRow = 2 To lastInputRow
+        groupId = UCase(Trim(ReadCell("PANELS", "A" & inputRow)))
+        If groupId = "" Then
+            If RowHasData("PANELS", inputRow, 7) Then
+                configError = "PANELS IDなし 行" & inputRow
+                Exit Function
+            End If
+        Else
+            configError = "PANELS 行" & inputRow
+            If Not IsId(groupId) Then Exit Function
+            If FindGroup(groupId) <> 0 Then
+                configError = configError & " ID重複"
+                Exit Function
+            End If
+            homeCell = UCase(Trim(ReadCell("PANELS", "D" & inputRow)))
+            If Not IsAddress(homeCell) Then
+                configError = configError & " HOMEセル不正"
+                Exit Function
+            End If
+            If homeCell = "B5" Or homeCell = "B2" Then
+                configError = configError & " 予約セル"
+                Exit Function
+            End If
+            If Not ValidHomeAnchor(homeCell) Then
+                configError = configError & " 結合範囲の左上セルを指定"
+                Exit Function
+            End If
+            For checkIndex = 1 To groupCount
+                If homeAddresses(checkIndex) = homeCell Then
+                    configError = configError & " HOMEセル重複"
+                    Exit Function
+                End If
+            Next checkIndex
+            alarmYesNo = UCase(Trim(ReadCell("PANELS", "E" & inputRow)))
+            If alarmYesNo <> "YES" And alarmYesNo <> "NO" Then
+                configError = configError & " YES/NO指定"
+                Exit Function
+            End If
+            groupCount = groupCount + 1
+            groupIds(groupCount) = groupId
+            homeAddresses(groupCount) = homeCell
+            panelNames(groupCount) = Trim(ReadCell("PANELS", "B" & inputRow))
+            alarmGroupLabels(groupCount) = Trim(ReadCell("PANELS", "C" & inputRow))
+            If panelNames(groupCount) = "" Or alarmGroupLabels(groupCount) = "" Then
+                configError = configError & " 名称なし"
+                Exit Function
+            End If
+            hasAlarm(groupCount) = (alarmYesNo = "YES")
+            mapRowCounts(groupCount) = 0
+            mapColumnCounts(groupCount) = 0
+            If hasAlarm(groupCount) Then
+                rowText = Trim(ReadCell("PANELS", "F" & inputRow))
+                columnText = Trim(ReadCell("PANELS", "G" & inputRow))
+                If Not IsSmallInt(rowText) Or Not IsSmallInt(columnText) Then
+                    configError = configError & " 行列は1-12"
+                    Exit Function
+                End If
+                mapRowCounts(groupCount) = CLng(rowText)
+                mapColumnCounts(groupCount) = CLng(columnText)
+            End If
+        End If
+    Next inputRow
+    ' 次に個別警報を読む。グループIDがPANELSにあるかも確認する。
+    lastInputRow = LastRow("ALARMS")
+    If lastInputRow > MAX_ALARMS + 1 Then
+        configError = "ALARMSは5000行まで"
+        Exit Function
+    End If
+    For inputRow = 2 To lastInputRow
+        groupId = UCase(Trim(ReadCell("ALARMS", "A" & inputRow)))
+        If groupId = "" Then
+            If RowHasData("ALARMS", inputRow, 6) Then
+                configError = "ALARMS IDなし 行" & inputRow
+                Exit Function
+            End If
+        Else
+            configError = "ALARMS 行" & inputRow
+            groupIndex = FindGroup(groupId)
+            If groupIndex = 0 Then
+                configError = configError & " 未登録ID"
+                Exit Function
+            End If
+            If Not hasAlarm(groupIndex) Then
+                configError = configError & " 警報なしのグループ"
+                Exit Function
+            End If
+            rowText = UCase(Trim(ReadCell("ALARMS", "B" & inputRow)))
+            columnText = Trim(ReadCell("ALARMS", "C" & inputRow))
+            If Len(rowText) <> 1 Then
+                configError = configError & " 行記号"
+                Exit Function
+            End If
+            If Asc(rowText) < 65 Or Asc(rowText) > 76 Then
+                configError = configError & " 行記号"
+                Exit Function
+            End If
+            If Not IsSmallInt(columnText) Then
+                configError = configError & " 列番号"
+                Exit Function
+            End If
+            alarmCount = alarmCount + 1
+            alarmGroupIndexes(alarmCount) = groupIndex
+            alarmRows(alarmCount) = Asc(rowText) - 64
+            alarmColumns(alarmCount) = CLng(columnText)
+            If alarmRows(alarmCount) > mapRowCounts(groupIndex) Or alarmColumns(alarmCount) > mapColumnCounts(groupIndex) Then
+                configError = configError & " 窓範囲外"
+                Exit Function
+            End If
+            For checkIndex = 1 To alarmCount - 1
+                If alarmGroupIndexes(checkIndex) = groupIndex And alarmRows(checkIndex) = alarmRows(alarmCount) And alarmColumns(checkIndex) = alarmColumns(alarmCount) Then
+                    configError = configError & " 窓重複"
+                    Exit Function
+                End If
+            Next checkIndex
+            alarmNames(alarmCount) = Trim(ReadCell("ALARMS", "D" & inputRow))
+            alarmUrls(alarmCount) = Trim(ReadCell("ALARMS", "E" & inputRow))
+            alarmCheckStatus(alarmCount) = Trim(ReadCell("ALARMS", "F" & inputRow))
+            If alarmNames(alarmCount) = "" Then
+                configError = configError & " 名称なし"
+                Exit Function
+            End If
+            If alarmUrls(alarmCount) <> "" Then
+                If Not IsHttps(alarmUrls(alarmCount)) Then
+                    configError = configError & " HTTPS URLのみ"
+                    Exit Function
+                End If
+            End If
+            If alarmCheckStatus(alarmCount) = "確認済" And alarmUrls(alarmCount) = "" Then
+                configError = configError & " 確認済だがURLなし"
+                Exit Function
+            End If
+        End If
+    Next inputRow
+    LoadConfig = True
+End Function
+
+
+' ------------------------------------------------------------
+' FindGroup：グループIDを配列から探す。見つかれば配列番号、なければ0を返す。
+' 引数 id (String)：警報グループID
+' ------------------------------------------------------------
+Private Function FindGroup(ByVal id As String) As Long
+    Dim i As Long  ' 繰り返し処理の番号
+    For i = 1 To groupCount
+        If groupIds(i) = id Then
+            FindGroup = i
+            Exit Function
+        End If
+    Next i
+End Function
+
+' ------------------------------------------------------------
+' IsId：シート名に使うIDが英数字とアンダーバーのみ、1～20文字か確認する。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Function IsId(ByVal s As String) As Boolean
+    Dim i As Long  ' 繰り返し処理の番号
+    Dim t As String  ' 検査中の1文字
+    If Len(s) < 1 Or Len(s) > 20 Then Exit Function
+    For i = 1 To Len(s)
+        t = Mid(s, i, 1)
+        If InStr("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", t) = 0 Then Exit Function
+    Next i
+    IsId = True
+End Function
+
+' ------------------------------------------------------------
+' IsSmallInt：行数・列数に使用できる1～12の整数文字列か確認する。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Function IsSmallInt(ByVal s As String) As Boolean
+    Dim i As Long  ' 繰り返し処理の番号
+    For i = 1 To 12
+        If s = CStr(i) Then
+            IsSmallInt = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+' ------------------------------------------------------------
+' IsAddress：HOMEセル番地を検査する。A1形式、100列×500行以内に限定する。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Function IsAddress(ByVal s As String) As Boolean
+    Dim i As Long  ' 繰り返し処理の番号
+    Dim ch As String  ' 番地の列部分を読むための1文字
+    Dim col As Long  ' 列記号を変換した列番号
+    Dim rowS As String  ' 番地の行部分の文字列
+    If Len(s) < 2 Or Len(s) > 6 Then Exit Function
+    For i = 1 To Len(s)
+        ch = Mid(s, i, 1)
+        If ch < "A" Or ch > "Z" Then Exit For
+        col = col * 26 + Asc(ch) - 64
+    Next i
+    If col < 1 Or col > 100 Or i > Len(s) Then Exit Function
+    rowS = Mid(s, i)
+    If Len(rowS) > 3 Then Exit Function
+    For i = 1 To Len(rowS)
+        If InStr("0123456789", Mid(rowS, i, 1)) = 0 Then Exit Function
+    Next i
+    If CLng(rowS) < 1 Or CLng(rowS) > 500 Then Exit Function
+    If CStr(CLng(rowS)) <> rowS Then Exit Function
+    IsAddress = True
+End Function
+
+' ------------------------------------------------------------
+' IsHttps：URLがHTTPS形式で空白や改行などを含まないかを確認する。文書の正しさやアクセス権は検査しない。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Function IsHttps(ByVal s As String) As Boolean
+    IsHttps = (LCase(Left(s, 8)) = "https://" And Len(s) > 8 And InStr(s, Chr(34)) = 0 And InStr(s, Chr(10)) = 0 And InStr(s, Chr(13)) = 0 And InStr(s, " ") = 0)
+End Function
+
+' ------------------------------------------------------------
+' RowHasData：IDが空欄でも他の列に値が入っているか調べる。入力漏れ検出に使用。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 r (Long)：行番号
+' 引数 nc (Long)：列数
+' ------------------------------------------------------------
+Private Function RowHasData(ByVal s As String, ByVal r As Long, ByVal nc As Long) As Boolean
+    Dim i As Long  ' 繰り返し処理の番号
+    For i = 1 To nc
+        If ReadCell(s, Chr(64 + i) & r) <> "" Then
+            RowHasData = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+' ------------------------------------------------------------
+' WriteRow：配列の値を指定したシートの1行に、A列から順番に書き込む。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 r (Long)：行番号
+' 引数 a (Variant)：セル番地（WriteRowでは書き込む配列）
+' ------------------------------------------------------------
+Private Sub WriteRow(ByVal s As String, ByVal r As Long, ByVal a As Variant)
+    Dim i As Long  ' 繰り返し処理の番号
+    For i = LBound(a) To UBound(a)
+        Put s, Chr(65 + i - LBound(a)) & r, CStr(a(i))
+    Next i
+End Sub
+
+' ------------------------------------------------------------
+' OwnedOrMissing：対象シートが存在しないか、A1の識別文字がAMSのものかを確認する。他のシートを上書きしないため。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Function OwnedOrMissing(ByVal s As String) As Boolean
+    If Not ExistsSheet(s) Then
+        OwnedOrMissing = True
+    Else
+        OwnedOrMissing = (ReadCell(s, "A1") = TAG)
+    End If
+End Function
+
+' ------------------------------------------------------------
+' HideOwned：AMSが生成したシートだけを非表示にする。削除はしない。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Sub HideOwned(ByVal s As String)
+    If ExistsSheet(s) Then
+        If ReadCell(s, "A1") = TAG Then SetVisible s, False
+    End If
+End Sub
+
+' ------------------------------------------------------------
+' MakeMap：個別警報窓のタイトル、行列番号、罫線、HOMEに戻るリンクを作る。警報名は更新処理で別に入れる。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 title (String)：個別マップのタイトル
+' 引数 nr (Long)：行数
+' 引数 nc (Long)：列数
+' ------------------------------------------------------------
+Private Sub MakeMap(ByVal s As String, ByVal title As String, ByVal nr As Long, ByVal nc As Long)
+    Dim i As Long  ' 繰り返し処理の番号
+    Dim j As Long  ' 内側の繰り返し処理の番号
+    Dim endCol As String  ' 警報窓の最後の列記号
+    Dim buttonStart As String  ' 戻るボタン左端の列
+    Dim buttonEnd As String  ' 戻るボタン右端の列
+    Dim buttonAddr As String  ' 戻るボタン左上セル
+    endCol = Chr(66 + nc)
+    MapLayout s, nr, nc
+    BoxCell s, "B2:" & endCol & "2", title, 17, False
+    For i = 1 To nc
+        Put s, Chr(66 + i) & "4", CStr(i)
+    Next i
+    For i = 1 To nr
+        Put s, "B" & (4 + i), Chr(64 + i)
+    Next i
+    If nc >= 3 Then
+        buttonStart = Chr(64 + nc): buttonEnd = endCol
+    Else
+        buttonStart = "B": buttonEnd = "D"
+    End If
+    buttonAddr = buttonStart & (nr + 7)
+    BoxCell s, buttonAddr & ":" & buttonEnd & (nr + 7), "一覧に戻る", 11, True
+    LinkCell s, buttonAddr, "一覧に戻る", "HOME", ""
+    Put s, "O1", buttonAddr
+    HideMeta s
+
+End Sub
+
+' === Microsoft Excel VBA専用アダプター ===
+
+' ------------------------------------------------------------
+' InitDoc：処理対象のブックを取得する。以降はこのブックだけを操作する。
+' ------------------------------------------------------------
+Private Sub InitDoc()
+    Set amsDocument = ActiveWorkbook
+End Sub
+
+' ------------------------------------------------------------
+' ErrorText：実行時エラーの番号と説明を文字列にまとめる。
+' ------------------------------------------------------------
+Private Function ErrorText() As String
+    ErrorText = CStr(Err.Number) & " / " & Err.Description
+End Function
+
+' ------------------------------------------------------------
+' ExistsSheet：指定したシート名がブック内にあるか確認する。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Function ExistsSheet(ByVal s As String) As Boolean
+    Dim ws As Object  ' 処理対象のExcelワークシート
+    For Each ws In amsDocument.Worksheets
+        If UCase(ws.Name) = UCase(s) Then
+            ExistsSheet = True
+            Exit Function
+        End If
+    Next ws
+End Function
+
+' ------------------------------------------------------------
+' EnsureSheet：指定のシートがなければ末尾に追加する。すでにあれば何もしない。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Sub EnsureSheet(ByVal s As String)
+    Dim ws As Worksheet  ' 処理対象のExcelワークシート
+    If Not ExistsSheet(s) Then
+        Set ws = amsDocument.Worksheets.Add(After:=amsDocument.Worksheets(amsDocument.Worksheets.Count))
+        ws.Name = s
+    End If
+End Sub
+
+' ------------------------------------------------------------
+' ReadCell：指定したシートとセルから表示用の文字列を取得する。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 a (String)：セル番地（WriteRowでは書き込む配列）
+' ------------------------------------------------------------
+Private Function ReadCell(ByVal s As String, ByVal a As String) As String
+    ReadCell = CStr(amsDocument.Worksheets(s).Range(a).Value2)
+End Function
+
+' ------------------------------------------------------------
+' Put：指定セルへ文字列を書き込む。数式ではなく文字として扱う。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 a (String)：セル番地（WriteRowでは書き込む配列）
+' 引数 txt (String)：表示する文字列
+' ------------------------------------------------------------
+Private Sub Put(ByVal s As String, ByVal a As String, ByVal txt As String)
+    With amsDocument.Worksheets(s).Range(a)
+        .NumberFormat = "@"
+        .Value2 = txt
+    End With
+End Sub
+
+' ------------------------------------------------------------
+' LastRow：データが入っている最後の行番号を取得する。設定表の読み込み範囲を決めるため。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Function LastRow(ByVal s As String) As Long
+    Dim x As Range  ' 処理するセルまたはセル範囲
+    Set x = amsDocument.Worksheets(s).Cells.Find(What:="*", After:=amsDocument.Worksheets(s).Range("A1"), LookIn:=xlFormulas, LookAt:=xlPart, SearchOrder:=xlByRows, SearchDirection:=xlPrevious, MatchCase:=False, SearchFormat:=False)
+    If x Is Nothing Then LastRow = 1 Else LastRow = x.Row
+End Function
+
+' ------------------------------------------------------------
+' ValidHomeAnchor：結合セルの場合、指定番地が左上セルか確認する。通常セルはそのまま使える。
+' 引数 a (String)：セル番地（WriteRowでは書き込む配列）
+' ------------------------------------------------------------
+Private Function ValidHomeAnchor(ByVal a As String) As Boolean
+    With amsDocument.Worksheets("HOME").Range(a)
+        ValidHomeAnchor = (.MergeArea.Cells(1, 1).Address(False, False) = a)
+    End With
+End Function
+
+' ------------------------------------------------------------
+' PlainCell：セルに表示文字だけを残し、リンクとリンクの下線を取り除く。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 a (String)：セル番地（WriteRowでは書き込む配列）
+' 引数 txt (String)：表示する文字列
+' ------------------------------------------------------------
+Private Sub PlainCell(ByVal s As String, ByVal a As String, ByVal txt As String)
+    Dim x As Range  ' 処理するセルまたはセル範囲
+    Set x = amsDocument.Worksheets(s).Range(a)
+    x.ClearHyperlinks
+    Put s, a, txt
+    x.Font.Underline = xlUnderlineStyleNone
+    x.Font.Color = vbBlack
+End Sub
+
+' ------------------------------------------------------------
+' LinkCell：文字をハイパーリンクにする。targetがある場合はシート内移動、空欄ならurlを開く。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 a (String)：セル番地（WriteRowでは書き込む配列）
+' 引数 txt (String)：表示する文字列
+' 引数 target (String)：移動先シート名。空なら外部URL
+' 引数 url (String)：外部文書のURL
+' ------------------------------------------------------------
+Private Sub LinkCell(ByVal s As String, ByVal a As String, ByVal txt As String, ByVal target As String, ByVal url As String)
+    Dim ws As Worksheet  ' 処理対象のExcelワークシート
+    Dim x As Range  ' 処理するセルまたはセル範囲
+    Dim bg As Long  ' リンク設定前の背景色
+    Dim sz As Double  ' 文字サイズ
+    Dim nm As String  ' フォント名
+    Dim b As Boolean  ' 初期設定配列の1行分、または文字の太字設定
+    Set ws = amsDocument.Worksheets(s)
+    Set x = ws.Range(a)
+    bg = x.Interior.Color
+    sz = x.Font.Size
+    nm = x.Font.Name
+    b = x.Font.Bold
+    x.ClearHyperlinks
+    If target <> "" Then
+        ws.Hyperlinks.Add Anchor:=x, Address:="", SubAddress:="'" & target & "'!A1", TextToDisplay:=txt
+    Else
+        ws.Hyperlinks.Add Anchor:=x, Address:=url, TextToDisplay:=txt
+    End If
+    With x
+        .Interior.Color = bg
+        .Font.Name = nm: .Font.Size = sz: .Font.Bold = b
+        .Font.Color = RGB(0, 70, 155): .Font.Underline = xlUnderlineStyleSingle
+    End With
+End Sub
+
+' ------------------------------------------------------------
+' SetVisible：指定シートの表示・非表示を切り替える。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 flag (Boolean)：Trueで表示、Falseで非表示
+' ------------------------------------------------------------
+Private Sub SetVisible(ByVal s As String, ByVal flag As Boolean)
+    If flag Then amsDocument.Worksheets(s).Visible = xlSheetVisible Else amsDocument.Worksheets(s).Visible = xlSheetHidden
+End Sub
+
+' ------------------------------------------------------------
+' PrepareGenerated：自動生成シートを再利用できる状態に戻す。個別マップや検索表への直接入力は消えるので注意。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Sub PrepareGenerated(ByVal s As String)
+    Dim ws As Worksheet  ' 処理対象のExcelワークシート
+    EnsureSheet s
+    Set ws = amsDocument.Worksheets(s)
+    SetVisible s, True
+    If ws.AutoFilterMode Then ws.AutoFilterMode = False
+    If s = "SEARCH" Then ws.Rows("1:5205").Hidden = False
+    With ws.UsedRange
+        .UnMerge
+        .Clear
+    End With
+    Put s, "A1", TAG
+    ws.Range("A1").Font.Color = RGB(160, 160, 160)
+    ws.Range("A1").Font.Size = 7
+End Sub
+
+' ------------------------------------------------------------
+' BaseHome：HOMEの初期背景、列幅、行高、フォントを設定する。初回のみ実行。
+' ------------------------------------------------------------
+Private Sub BaseHome()
+    With amsDocument.Worksheets("HOME").Range("A1:AB28")
+        .ColumnWidth = 4.5: .RowHeight = 18
+        .Interior.Color = vbWhite: .Font.Name = "Meiryo UI": .Font.Color = vbBlack
+    End With
+End Sub
+
+' ------------------------------------------------------------
+' BoxCell：セル範囲を結合して、文字・背景・罫線を設定する。HOMEの初期配置や見出しに使用。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 a (String)：セル番地（WriteRowでは書き込む配列）
+' 引数 txt (String)：表示する文字列
+' 引数 sz (Long)：フォントサイズ
+' 引数 border (Boolean)：罫線を付けるかどうか
+' ------------------------------------------------------------
+Private Sub BoxCell(ByVal s As String, ByVal a As String, ByVal txt As String, ByVal sz As Long, ByVal border As Boolean)
+    Dim x As Range  ' 処理するセルまたはセル範囲
+    Set x = amsDocument.Worksheets(s).Range(a)
+    x.Merge
+    Put s, x.Cells(1, 1).Address(False, False), txt
+    With x
+        .Interior.Color = vbWhite: .Font.Name = "Meiryo UI": .Font.Size = sz
+        .Font.Color = vbBlack: .HorizontalAlignment = xlCenter: .VerticalAlignment = xlCenter: .WrapText = True
+        If border Then .Borders.LineStyle = xlContinuous: .Borders.Color = RGB(45, 45, 45): .Borders.Weight = xlThin
+    End With
+End Sub
+
+' ------------------------------------------------------------
+' MapLayout：個別警報窓の行高・列幅・罫線を設定する。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 nr (Long)：行数
+' 引数 nc (Long)：列数
+' ------------------------------------------------------------
+Private Sub MapLayout(ByVal s As String, ByVal nr As Long, ByVal nc As Long)
+    Dim ws As Worksheet  ' 処理対象のExcelワークシート
+    Dim x As Range  ' 処理するセルまたはセル範囲
+    Set ws = amsDocument.Worksheets(s)
+    With ws.Range("B2:N20")
+        .Interior.Color = vbWhite: .Font.Name = "Meiryo UI": .Font.Size = 11
+        .HorizontalAlignment = xlCenter: .VerticalAlignment = xlCenter: .WrapText = True
+        .RowHeight = 32: .ColumnWidth = 15
+    End With
+    ws.Columns("B").ColumnWidth = 6
+    ws.Rows(4).RowHeight = 20
+    Set x = ws.Range(ws.Cells(4, 2), ws.Cells(4 + nr, 2 + nc))
+    x.Borders.LineStyle = xlContinuous: x.Borders.Color = vbBlack: x.Borders.Weight = xlThin
+End Sub
+
+' ------------------------------------------------------------
+' FormatInput：設定表の見出しと列幅を整える。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' 引数 nc (Long)：列数
+' ------------------------------------------------------------
+Private Sub FormatInput(ByVal s As String, ByVal nc As Long)
+    With amsDocument.Worksheets(s)
+        .Range(.Cells(1, 1), .Cells(1, nc)).Font.Bold = True
+        .Range(.Cells(1, 1), .Cells(1, nc)).Interior.Color = RGB(228, 235, 243)
+        .Range(.Columns(1), .Columns(nc)).ColumnWidth = 19
+        If s = "ALARMS" Then .Columns("E").ColumnWidth = 48
+    End With
+End Sub
+
+' ------------------------------------------------------------
+' FormatSearch：検索表の見出しと標準フィルターを設定する。閲覧時にマクロは不要。
+' 引数 last (Long)：検索表の最終行番号
+' ------------------------------------------------------------
+Private Sub FormatSearch(ByVal last As Long)
+    Dim ws As Worksheet  ' 処理対象のExcelワークシート
+    Set ws = amsDocument.Worksheets("SEARCH")
+    FormatInput "SEARCH", 7
+    ws.Range("A4:G4").Font.Bold = True
+    ws.Range("A4:G4").Interior.Color = RGB(228, 235, 243)
+    ws.Columns("D").ColumnWidth = 34
+    If last >= 5 Then ws.Range("A4:G" & last).AutoFilter
+End Sub
+
+' ------------------------------------------------------------
+' HideMeta：個別マップの内部管理用セル（O1）を含む列を隠す。戻るボタンの再生成に使用。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Sub HideMeta(ByVal s As String)
+    amsDocument.Worksheets(s).Columns("O").Hidden = True
+End Sub
+
+' ------------------------------------------------------------
+' ActivateHome：更新後にHOMEを表示してA1を選択する。
+' ------------------------------------------------------------
+Private Sub ActivateHome()
+    amsDocument.Worksheets("HOME").Activate
+    ActiveWindow.DisplayGridlines = False
+    amsDocument.Worksheets("HOME").Range("A1").Select
+End Sub
+
+
+
+' ------------------------------------------------------------
+' IsManagedMap：名前がMAP_で始まり、AMS識別文字が一致する既存シートか判定する。
+' 引数 s (String)：シート名（検査関数では検査する文字列）
+' ------------------------------------------------------------
+Private Function IsManagedMap(ByVal s As String) As Boolean
+    If UCase(Left(s, 4)) <> "MAP_" Then Exit Function
+    If Not ExistsSheet(s) Then Exit Function
+    IsManagedMap = (ReadCell(s, "A1") = TAG)
+End Function
+
+
+' ------------------------------------------------------------
+' ClearHomeMapLinks：HOMEに残っているAMS生成マップへの旧リンクを外す。設定表で登録されたリンクは後で作り直す。
+' ------------------------------------------------------------
+Private Sub ClearHomeMapLinks()
+    Dim ws As Worksheet  ' 処理対象のExcelワークシート
+    Dim i As Long  ' 繰り返し処理の番号
+    Dim link As Hyperlink  ' 既存のハイパーリンク
+    Dim targetName As String  ' 既存リンクが指しているシート名
+    Dim separatorPos As Long  ' リンク文字列内の区切り位置
+    Dim x As Range  ' 処理するセルまたはセル範囲
+    Set ws = amsDocument.Worksheets("HOME")
+    ' 後ろから調べるとリンク削除によって番号がずれない。
+    For i = ws.Hyperlinks.Count To 1 Step -1
+        Set link = ws.Hyperlinks(i)
+        If link.Type = msoHyperlinkRange And link.Address = "" Then
+            targetName = Replace(link.SubAddress, "'", "")
+            separatorPos = InStrRev(targetName, "!")
+            If separatorPos > 0 Then
+                If UCase(Mid(targetName, separatorPos + 1)) = "A1" Then
+                    targetName = Left(targetName, separatorPos - 1)
+                    If IsManagedMap(targetName) Then
+                        Set x = link.Range.Cells(1, 1)
+                        ' 文字と罫線は残して、リンクだけを外す。
+                        x.ClearHyperlinks
+                        x.Font.Underline = xlUnderlineStyleNone
+                        x.Font.Color = vbBlack
+                    End If
+                End If
+            End If
+        End If
+    Next i
+End Sub
+
+
+' ------------------------------------------------------------
+' HideUnusedMaps：設定から削除された、または警報なしに変更されたAMS生成マップを非表示にする。
+' ------------------------------------------------------------
+Private Sub HideUnusedMaps()
+    Dim ws As Worksheet  ' 処理対象のExcelワークシート
+    Dim groupNo As Long  ' 設定表内で見つかったグループ番号
+    ' HOMEを先に表示し、現在表示中のシートを隠す問題を避ける。
+    amsDocument.Worksheets("HOME").Activate
+    For Each ws In amsDocument.Worksheets
+        If IsManagedMap(ws.Name) Then
+            groupNo = FindGroup(Mid(ws.Name, 5))
+            If groupNo = 0 Then
+                HideOwned ws.Name
+            ElseIf Not hasAlarm(groupNo) Then
+                HideOwned ws.Name
+            End If
+        End If
+    Next ws
+End Sub
+
+
+' ------------------------------------------------------------
+' ArrangeSheets：HOME、登録順のマップ、SEARCH、PANELS、ALARMSの順へ並び替える。その他のシートは消さない。
+' ------------------------------------------------------------
+Private Sub ArrangeSheets()
+    Dim i As Long  ' グループを逆順に処理する番号
+    Dim sheetName As String  ' 移動する個別マップ名
+    ' 管理用シートは末尾へ移す。その他のシートは残す。
+    If amsDocument.Sheets(amsDocument.Sheets.Count).Name <> "PANELS" Then
+        amsDocument.Worksheets("PANELS").Move After:=amsDocument.Sheets(amsDocument.Sheets.Count)
+    End If
+    If amsDocument.Sheets(amsDocument.Sheets.Count).Name <> "ALARMS" Then
+        amsDocument.Worksheets("ALARMS").Move After:=amsDocument.Sheets(amsDocument.Sheets.Count)
+    End If
+    ' 逆順で先頭に移すと、最後はHOME→個別MAP→SEARCHになる。
+    If amsDocument.Sheets(1).Name <> "SEARCH" Then
+        amsDocument.Worksheets("SEARCH").Move Before:=amsDocument.Sheets(1)
+    End If
+    For i = groupCount To 1 Step -1
+        If hasAlarm(i) Then
+            sheetName = "MAP_" & groupIds(i)
+            If amsDocument.Sheets(1).Name <> sheetName Then
+                amsDocument.Worksheets(sheetName).Move Before:=amsDocument.Sheets(1)
+            End If
+        End If
+    Next i
+    If amsDocument.Sheets(1).Name <> "HOME" Then
+        amsDocument.Worksheets("HOME").Move Before:=amsDocument.Sheets(1)
+    End If
+End Sub
+
+
+' ------------------------------------------------------------
+' RemoveLegacyTrack：旧版のAMS_TRACKを、識別文字が一致する場合に限って削除する。新規作成はしない。
+' ------------------------------------------------------------
+Private Sub RemoveLegacyTrack()
+    Dim oldAlerts As Boolean  ' Excelの警告表示設定を退避する変数
+    Dim errorNo As Long  ' 退避したエラー番号
+    Dim errorMessage As String  ' 退避したエラー内容
+    If Not ExistsSheet("AMS_TRACK") Then Exit Sub
+    If ReadCell("AMS_TRACK", "A1") <> TAG Then Exit Sub
+    oldAlerts = Application.DisplayAlerts
+    On Error GoTo Failed
+    Application.DisplayAlerts = False
+    amsDocument.Worksheets("AMS_TRACK").Delete
+    Application.DisplayAlerts = oldAlerts
+    Exit Sub
+Failed:
+    errorNo = Err.Number
+    errorMessage = Err.Description
+    Application.DisplayAlerts = oldAlerts
+    Err.Raise errorNo, "RemoveLegacyTrack", errorMessage
+End Sub
+
+' ------------------------------------------------------------
+' CreateInitialHome：空の1枚だけならHOMEに名前を変更する。
+' 既に別のデータがある場合は、そのシートを残してHOMEを追加する。
+' ------------------------------------------------------------
+Private Sub CreateInitialHome()
+    Dim ws As Worksheet  ' 最初のワークシート
+    If amsDocument.Sheets.Count = 1 Then
+        Set ws = amsDocument.Worksheets(1)
+        If Application.CountA(ws.UsedRange) = 0 And ws.Shapes.Count = 0 Then
+            ws.Name = "HOME"
+            Exit Sub
+        End If
+    End If
+    EnsureSheet "HOME"
+End Sub
